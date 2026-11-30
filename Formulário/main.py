@@ -1,6 +1,7 @@
 import hashlib
 import os
 from datetime import datetime
+
 import pandas as pd
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
@@ -15,10 +16,32 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-SENHA_ADMIN = os.getenv("SENHA_ADMIN_CENSO", "admin123")
-SALT_LGPD = os.getenv("SALT_LGPD_CENSO", "CENSO_IES_SALT_2026")
 
-conn = st.connection("gsheets", type=GSheetsConnection)
+def _obter_config_segura(chave: str, padrao: str) -> str:
+    try:
+        if chave in st.secrets:
+            return str(st.secrets[chave])
+    except Exception:
+        pass
+    return os.getenv(chave, padrao)
+
+
+SENHA_ADMIN = _obter_config_segura("SENHA_ADMIN_CENSO", "admin123")
+SALT_LGPD = _obter_config_segura("SALT_LGPD_CENSO", "CENSO_IES_SALT_2026")
+
+
+def conectar_gsheets() -> GSheetsConnection:
+    try:
+        secao = st.secrets["connections"]["gsheets"]
+        if "private_key" in secao and isinstance(secao["private_key"], str):
+            secao["private_key"] = secao["private_key"].replace("\\n", "\n").strip()
+    except Exception:
+        pass
+    return st.connection("gsheets", type=GSheetsConnection)
+
+
+conn = conectar_gsheets()
+
 
 OPCOES = {
     "curso_turno": [
@@ -198,6 +221,34 @@ VALORES_INICIAIS = {
     "aceite_lgpd": False,
 }
 
+COLUNAS_BRUTAS_PADRAO = [
+    "chave_inscricao",
+    "data_hora_envio",
+    "nome_completo",
+    "curso_turno",
+    "faixa_etaria",
+    "cor_raca",
+    "estado_civil",
+    "bairro",
+    "cidade",
+    "transporte",
+    "pcd_necessidade",
+    "canal_aquisicao",
+    "motivos_escolha",
+    "concorrencia",
+    "atrito_matricula",
+    "situacao_trabalho",
+    "responsavel_financeiro",
+    "renda_familiar",
+    "beneficio_financeiro",
+    "tipo_escola_em",
+    "tempo_formado_em",
+    "primeira_graduacao",
+    "recursos_tecnologicos",
+    "objetivo_profissional",
+    "lgpd_aceite",
+]
+
 
 # ==============================================================================
 # 2. FUNÇÕES DE ETL, ANONIMIZAÇÃO E PERSISTÊNCIA NO GOOGLE SHEETS
@@ -218,7 +269,7 @@ def ler_base_bruta() -> pd.DataFrame:
     try:
         df = conn.read(worksheet="Respostas_Brutas", ttl=0)
         if df is None or df.empty:
-            return pd.DataFrame()
+            return pd.DataFrame(columns=COLUNAS_BRUTAS_PADRAO)
         df = df.dropna(how="all")
         if not df.empty and "chave_inscricao" in df.columns:
             df["chave_inscricao"] = (
@@ -231,11 +282,11 @@ def ler_base_bruta() -> pd.DataFrame:
         return df.reset_index(drop=True)
     except Exception as erro:
         st.error(f"Falha ao ler 'Respostas_Brutas' no Google Sheets: {erro}")
-        return pd.DataFrame()
+        return pd.DataFrame(columns=COLUNAS_BRUTAS_PADRAO)
 
 
 def transformar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
-    if df_bruto is None or df_bruto.empty:
+    if df_bruto is None or df_bruto.empty or "chave_inscricao" not in df_bruto.columns:
         return pd.DataFrame()
 
     df = df_bruto.copy()
@@ -251,18 +302,29 @@ def transformar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
 
     df["id_anonimo"] = df["chave_inscricao"].apply(gerar_id_anonimo)
     df["bairro"] = (
-        df["bairro"].fillna("NÃO INFORMADO").astype(str).str.strip().str.upper()
+        df.get("bairro", pd.Series(dtype=str))
+        .fillna("NÃO INFORMADO")
+        .astype(str)
+        .str.strip()
+        .str.upper()
     )
     df["cidade"] = (
-        df["cidade"].fillna("NÃO INFORMADA").astype(str).str.strip().str.upper()
+        df.get("cidade", pd.Series(dtype=str))
+        .fillna("NÃO INFORMADA")
+        .astype(str)
+        .str.strip()
+        .str.upper()
     )
 
-    df["data_hora_envio"] = pd.to_datetime(df["data_hora_envio"], errors="coerce")
+    df["data_hora_envio"] = pd.to_datetime(
+        df.get("data_hora_envio", pd.Series(dtype=str)), errors="coerce"
+    )
     df = df.sort_values("data_hora_envio").drop_duplicates(
         subset=["chave_inscricao"], keep="last"
     )
 
-    partes_curso = df["curso_turno"].astype(str).str.split(" - ", n=1, expand=True)
+    curso_series = df.get("curso_turno", pd.Series("", index=df.index)).astype(str)
+    partes_curso = curso_series.str.split(" - ", n=1, expand=True)
     df["curso_nome"] = partes_curso[0].str.strip()
     df["turno"] = (
         partes_curso[1].fillna("Não Especificado").str.strip()
@@ -270,24 +332,27 @@ def transformar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
         else "Não Especificado"
     )
 
-    df["flag_pcd"] = df["pcd_necessidade"].apply(
-        lambda x: 0 if str(x).strip() == "Não" else 1
-    )
-    df["flag_trabalha"] = df["situacao_trabalho"].apply(
+    pcd_series = df.get("pcd_necessidade", pd.Series("Não", index=df.index))
+    trabalho_series = df.get("situacao_trabalho", pd.Series("", index=df.index))
+    recursos_series = df.get("recursos_tecnologicos", pd.Series("", index=df.index))
+    graduacao_series = df.get("primeira_graduacao", pd.Series("", index=df.index))
+
+    df["flag_pcd"] = pcd_series.apply(lambda x: 0 if str(x).strip() == "Não" else 1)
+    df["flag_trabalha"] = trabalho_series.apply(
         lambda x: 1 if str(x).startswith(("Trabalha", "Estágio")) else 0
     )
-    df["flag_computador"] = df["recursos_tecnologicos"].apply(
+    df["flag_computador"] = recursos_series.apply(
         lambda x: 1 if "Computador ou notebook" in str(x) else 0
     )
-    df["flag_apenas_celular"] = df["recursos_tecnologicos"].apply(
+    df["flag_apenas_celular"] = recursos_series.apply(
         lambda x: (
             1 if ("Apenas smartphone" in str(x) and "Computador" not in str(x)) else 0
         )
     )
-    df["flag_wifi"] = df["recursos_tecnologicos"].apply(
+    df["flag_wifi"] = recursos_series.apply(
         lambda x: 1 if "Wi-Fi" in str(x) else 0
     )
-    df["flag_primeira_graduacao"] = df["primeira_graduacao"].apply(
+    df["flag_primeira_graduacao"] = graduacao_series.apply(
         lambda x: 1 if str(x).startswith("Sim, é a primeira") else 0
     )
 
@@ -306,11 +371,58 @@ def transformar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
         "31 a 40 anos": 5,
         "Acima de 40 anos": 6,
     }
-    df["renda_ordinal"] = df["renda_familiar"].map(mapa_renda).fillna(0).astype(int)
-    df["idade_ordinal"] = df["faixa_etaria"].map(mapa_idade).fillna(0).astype(int)
+    df["renda_ordinal"] = (
+        df.get("renda_familiar", pd.Series(dtype=str))
+        .map(mapa_renda)
+        .fillna(0)
+        .astype(int)
+    )
+    df["idade_ordinal"] = (
+        df.get("faixa_etaria", pd.Series(dtype=str))
+        .map(mapa_idade)
+        .fillna(0)
+        .astype(int)
+    )
     df["data_hora_envio"] = df["data_hora_envio"].dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    return df.reset_index(drop=True)
+    colunas_analiticas = [
+        "id_anonimo",
+        "data_hora_envio",
+        "curso_turno",
+        "curso_nome",
+        "turno",
+        "faixa_etaria",
+        "idade_ordinal",
+        "cor_raca",
+        "estado_civil",
+        "bairro",
+        "cidade",
+        "transporte",
+        "pcd_necessidade",
+        "flag_pcd",
+        "canal_aquisicao",
+        "motivos_escolha",
+        "concorrencia",
+        "atrito_matricula",
+        "situacao_trabalho",
+        "flag_trabalha",
+        "responsavel_financeiro",
+        "renda_familiar",
+        "renda_ordinal",
+        "beneficio_financeiro",
+        "tipo_escola_em",
+        "tempo_formado_em",
+        "primeira_graduacao",
+        "flag_primeira_graduacao",
+        "recursos_tecnologicos",
+        "flag_computador",
+        "flag_apenas_celular",
+        "flag_wifi",
+        "objetivo_profissional",
+        "lgpd_aceite",
+    ]
+    colunas_existentes = [c for c in colunas_analiticas if c in df.columns]
+    return df[colunas_existentes].reset_index(drop=True)
 
 
 def gravar_sheets_seguro(df_bruto_atualizado: pd.DataFrame) -> bool:
@@ -331,8 +443,7 @@ def salvar_resposta(registro: dict) -> bool:
     registro["chave_inscricao"] = chave
 
     if not df_atual.empty and "chave_inscricao" in df_atual.columns:
-        if chave in df_atual["chave_inscricao"].values:
-            df_atual = df_atual[df_atual["chave_inscricao"] != chave]
+        df_atual = df_atual[df_atual["chave_inscricao"] != chave]
 
     df_final = pd.concat([df_atual, pd.DataFrame([registro])], ignore_index=True)
     return gravar_sheets_seguro(df_final)
@@ -341,7 +452,9 @@ def salvar_resposta(registro: dict) -> bool:
 def remover_por_chave(chave: str) -> bool:
     df_atual = ler_base_bruta()
     chave_limpa = padronizar_chave(chave)
-    if df_atual.empty or chave_limpa not in df_atual["chave_inscricao"].values:
+    if df_atual.empty or "chave_inscricao" not in df_atual.columns:
+        return False
+    if chave_limpa not in df_atual["chave_inscricao"].values:
         return False
     df_filtrado = df_atual[df_atual["chave_inscricao"] != chave_limpa]
     return gravar_sheets_seguro(df_filtrado)
@@ -351,16 +464,13 @@ def zerar_sistema_completo() -> bool:
     """Limpa os dados das abas no Google Sheets mantendo a planilha existente e zera a sessão."""
     try:
         df_atual = ler_base_bruta()
-        if not df_atual.empty:
-            df_vazio_bruto = pd.DataFrame(columns=df_atual.columns)
-        else:
-            df_vazio_bruto = pd.DataFrame()
-
+        df_vazio_bruto = pd.DataFrame(
+            columns=df_atual.columns if not df_atual.empty else COLUNAS_BRUTAS_PADRAO
+        )
         df_tratado_atual = transformar_base(df_atual)
-        if not df_tratado_atual.empty:
-            df_vazio_tratado = pd.DataFrame(columns=df_tratado_atual.columns)
-        else:
-            df_vazio_tratado = pd.DataFrame()
+        df_vazio_tratado = pd.DataFrame(
+            columns=df_tratado_atual.columns if not df_tratado_atual.empty else []
+        )
 
         conn.update(worksheet="Respostas_Brutas", data=df_vazio_bruto)
         conn.update(worksheet="Base_Tratada", data=df_vazio_tratado)
@@ -409,7 +519,7 @@ def carregar_respostas_existentes(chave: str) -> bool:
     st.session_state["chave_ativa"] = chave
 
     df = ler_base_bruta()
-    if df.empty or chave not in df["chave_inscricao"].values:
+    if df.empty or "chave_inscricao" not in df.columns or chave not in df["chave_inscricao"].values:
         return False
 
     linha = df[df["chave_inscricao"] == chave].iloc[-1]
@@ -848,33 +958,39 @@ if perfil == "📝 Questionário do Aluno":
                 "primeira_graduacao": primeira_graduacao,
                 "recursos_tecnologicos": " | ".join(recursos_ti),
                 "objetivo_profissional": objetivo_profissional,
-                "lgpd_aceite": True,
+                "lgpd_aceite": bool(aceite_lgpd),
             }
+
             if salvar_resposta(novo_registro):
-                st.success("✅ Dados salvos e processados no pipeline ETL com sucesso!")
-                st.balloons()
+                st.success(
+                    f"✅ Resposta salva com sucesso para a chave **{chave_atual}**! "
+                    "As abas `Respostas_Brutas` e `Base_Tratada` foram atualizadas."
+                )
 
 
 # ==============================================================================
-# 6. TELA DO ADMINISTRADOR
+# 6. PAINEL ADMINISTRATIVO (ETL, ANALYTICS E GESTÃO)
 # ==============================================================================
 elif perfil == "🔐 Painel de Dados (Admin)":
-    st.title("Painel Administrativo — ETL & Dados do Censo")
+    st.title("🔐 Painel Administrativo — ETL, LGPD & Indicadores")
 
     if not st.session_state["admin_autenticado"]:
         with st.form("form_login_admin"):
-            senha_digitada = st.text_input("Senha de acesso:", type="password")
-            entrar = st.form_submit_button("Entrar", type="primary")
-        if entrar:
-            if senha_digitada == SENHA_ADMIN:
+            senha_informada = st.text_input("Senha de acesso administrativo:", type="password")
+            btn_entrar = st.form_submit_button("Entrar", type="primary")
+
+        if btn_entrar:
+            if senha_informada == SENHA_ADMIN:
                 st.session_state["admin_autenticado"] = True
                 st.rerun()
             else:
                 st.error("Senha inválida.")
         st.stop()
 
-    col_top_l, col_top_r = st.columns([5, 1])
-    with col_top_r:
+    col_h1, col_h2 = st.columns([5, 1])
+    with col_h1:
+        st.caption("Sessão administrativa autenticada.")
+    with col_h2:
         if st.button("Sair", use_container_width=True):
             st.session_state["admin_autenticado"] = False
             st.rerun()
@@ -884,49 +1000,81 @@ elif perfil == "🔐 Painel de Dados (Admin)":
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Respostas Brutas", len(df_bruto))
-    m2.metric("Registros Únicos (ETL)", len(df_tratado))
-    m3.metric(
-        "Trabalham / Estágio",
-        int(df_tratado["flag_trabalha"].sum()) if not df_tratado.empty else 0,
+    m2.metric("Registros Únicos (Base Tratada)", len(df_tratado))
+    pct_trab = (
+        f"{(df_tratado['flag_trabalha'].mean() * 100):.1f}%"
+        if not df_tratado.empty and "flag_trabalha" in df_tratado.columns
+        else "0.0%"
     )
-    m4.metric(
-        "Com Computador/Notebook",
-        int(df_tratado["flag_computador"].sum()) if not df_tratado.empty else 0,
+    m3.metric("Trabalham / Estagiam", pct_trab)
+    pct_comp = (
+        f"{(df_tratado['flag_computador'].mean() * 100):.1f}%"
+        if not df_tratado.empty and "flag_computador" in df_tratado.columns
+        else "0.0%"
+    )
+    m4.metric("Possuem Computador/Notebook", pct_comp)
+
+    aba_analytics, aba_brutas, aba_gestao = st.tabs(
+        ["📊 Base Tratada (Anonimizada)", "📋 Respostas Brutas", "⚙️ Gestão e Exportação"]
     )
 
-    aba1, aba2, aba3 = st.tabs(
-        ["📊 Base Tratada (Anonimizada)", "📄 Respostas Brutas", "⚙️ Gestão & Manutenção"]
-    )
-
-    with aba1:
+    with aba_analytics:
         if df_tratado.empty:
-            st.info("Nenhum registro processado na Base Tratada.")
+            st.info("Ainda não há dados tratados para exibir.")
         else:
-            colunas_ocultas = [c for c in ["chave_inscricao", "nome_completo"] if c in df_tratado.columns]
-            st.dataframe(df_tratado.drop(columns=colunas_ocultas), use_container_width=True)
+            st.dataframe(df_tratado, use_container_width=True, hide_index=True)
+            g1, g2 = st.columns(2)
+            with g1:
+                st.subheader("Distribuição por Curso / Turno")
+                st.bar_chart(df_tratado["curso_turno"].value_counts())
+            with g2:
+                st.subheader("Distribuição por Faixa Etária")
+                st.bar_chart(df_tratado["faixa_etaria"].value_counts())
 
-    with aba2:
-        if df_bruto.empty:
-            st.info("Nenhuma resposta bruta encontrada.")
-        else:
-            st.dataframe(df_bruto, use_container_width=True)
+    with aba_brutas:
+        st.dataframe(df_bruto, use_container_width=True, hide_index=True)
 
-    with aba3:
-        st.subheader("Remover Registro por Chave de Inscrição")
-        chave_remover = st.text_input("Chave de inscrição a remover:")
-        if st.button("Excluir Registro"):
-            if remover_por_chave(chave_remover):
-                st.success("Registro removido e bases atualizadas no Google Sheets.")
+    with aba_gestao:
+        st.subheader("🔄 Reprocessar ETL")
+        if st.button("Executar ETL e Sincronizar Planilha", type="primary"):
+            if gravar_sheets_seguro(df_bruto):
+                st.success("Base_Tratada atualizada com sucesso no Google Sheets!")
                 st.rerun()
-            else:
-                st.warning("Chave não encontrada na base.")
 
         st.divider()
-        st.subheader("Zerar Dados do Sistema")
-        confirmar_reset = st.checkbox(
-            "Confirmo que desejo apagar todas as respostas das abas Respostas_Brutas e Base_Tratada."
-        )
-        if st.button("🗑️ Zerar Sistema Completo", type="primary", disabled=not confirmar_reset):
+        st.subheader("🗑️ Remover Registro por Chave de Inscrição")
+        chave_remover = st.text_input("Chave para excluir:", placeholder="Ex: INS2026001")
+        if st.button("Excluir Registro"):
+            if remover_por_chave(chave_remover):
+                st.success(f"Registro da chave **{padronizar_chave(chave_remover)}** removido.")
+                st.rerun()
+            else:
+                st.warning("Chave não encontrada na base bruta.")
+
+        st.divider()
+        st.subheader("⬇️ Exportar Dados")
+        c_exp1, c_exp2 = st.columns(2)
+        with c_exp1:
+            st.download_button(
+                "Baixar Base_Tratada (CSV)",
+                data=df_tratado.to_csv(index=False).encode("utf-8-sig"),
+                file_name="base_tratada_censo.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with c_exp2:
+            st.download_button(
+                "Baixar Respostas_Brutas (CSV)",
+                data=df_bruto.to_csv(index=False).encode("utf-8-sig"),
+                file_name="respostas_brutas_censo.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        st.divider()
+        st.subheader("⚠️ Limpar Dados das Abas")
+        confirmar_limpeza = st.checkbox("Confirmo que desejo apagar todos os registros das abas.")
+        if st.button("Limpar Planilha", disabled=not confirmar_limpeza):
             if zerar_sistema_completo():
-                st.success("Dados das abas zerados com sucesso.")
+                st.success("Dados das abas limpos com sucesso.")
                 st.rerun()
