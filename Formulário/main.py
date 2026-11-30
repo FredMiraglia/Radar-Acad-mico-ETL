@@ -31,12 +31,6 @@ SALT_LGPD = _obter_config_segura("SALT_LGPD_CENSO", "CENSO_IES_SALT_2026")
 
 
 def conectar_gsheets() -> GSheetsConnection:
-    try:
-        secao = st.secrets["connections"]["gsheets"]
-        if "private_key" in secao and isinstance(secao["private_key"], str):
-            secao["private_key"] = secao["private_key"].replace("\\n", "\n").strip()
-    except Exception:
-        pass
     return st.connection("gsheets", type=GSheetsConnection)
 
 

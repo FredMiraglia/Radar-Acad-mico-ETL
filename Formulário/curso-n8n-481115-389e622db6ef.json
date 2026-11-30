@@ -1,25 +1,35 @@
+@'
 import json
 
-NOME_JSON = "seu-arquivo.json"  # <-- Troque pelo nome real do seu arquivo JSON
-URL_PLANILHA = "https://docs.google.com/spreadsheets/d/SEU_ID_DA_PLANILHA/edit"  # <-- Troque pelo link da planilha
+NOME_JSON = "seu-arquivo.json"
+URL_PLANILHA = "https://docs.google.com/spreadsheets/d/1hzthBs66EIxZTwH7EbIKLduLiDAYEtDuc_T90lb4lRE/edit"
 
 with open(NOME_JSON, encoding="utf-8") as f:
-  dados = json.load(f)
+    d = json.load(f)
+
+chave_limpa = d["private_key"].replace("\r\n", "\n").strip()
 
 linhas = [
     'SENHA_ADMIN_CENSO = "admin123"',
     'SALT_LGPD_CENSO = "CENSO_IES_SALT_2026"',
     "",
     "[connections.gsheets]",
-    f"spreadsheet = {json.dumps(URL_PLANILHA)}",
+    f'spreadsheet = "{URL_PLANILHA}"',
+    f'type = "{d["type"]}"',
+    f'project_id = "{d["project_id"]}"',
+    f'private_key_id = "{d["private_key_id"]}"',
+    f'private_key = """{chave_limpa}"""',
+    f'client_email = "{d["client_email"]}"',
+    f'client_id = "{d["client_id"]}"',
+    f'auth_uri = "{d["auth_uri"]}"',
+    f'token_uri = "{d["token_uri"]}"',
+    f'auth_provider_x509_cert_url = "{d["auth_provider_x509_cert_url"]}"',
+    f'client_x509_cert_url = "{d["client_x509_cert_url"]}"',
+    f'universe_domain = "{d["universe_domain"]}"',
 ]
 
-for chave, valor in dados.items():
-  linhas.append(f"{chave} = {json.dumps(valor)}")
-
-resultado = "\n".join(linhas)
-
 with open("secrets_pronto.txt", "w", encoding="utf-8") as out:
-  out.write(resultado)
+    out.write("\n".join(linhas) + "\n")
 
-print("Arquivo secrets_pronto.txt gerado com sucesso!")
+print("Pronto! Arquivo secrets_pronto.txt criado.")
+'@ | python
