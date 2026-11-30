@@ -1,0 +1,25 @@
+import json
+
+NOME_JSON = "seu-arquivo.json"  # <-- Troque pelo nome real do seu arquivo JSON
+URL_PLANILHA = "https://docs.google.com/spreadsheets/d/SEU_ID_DA_PLANILHA/edit"  # <-- Troque pelo link da planilha
+
+with open(NOME_JSON, encoding="utf-8") as f:
+  dados = json.load(f)
+
+linhas = [
+    'SENHA_ADMIN_CENSO = "admin123"',
+    'SALT_LGPD_CENSO = "CENSO_IES_SALT_2026"',
+    "",
+    "[connections.gsheets]",
+    f"spreadsheet = {json.dumps(URL_PLANILHA)}",
+]
+
+for chave, valor in dados.items():
+  linhas.append(f"{chave} = {json.dumps(valor)}")
+
+resultado = "\n".join(linhas)
+
+with open("secrets_pronto.txt", "w", encoding="utf-8") as out:
+  out.write(resultado)
+
+print("Arquivo secrets_pronto.txt gerado com sucesso!")
