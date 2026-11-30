@@ -1,9 +1,9 @@
 import hashlib
 import os
-import tempfile
 from datetime import datetime
 import pandas as pd
 import streamlit as st
+from streamlit_gsheets import GSheetsConnection
 
 # ==============================================================================
 # 1. CONFIGURAÇÃO E CONSTANTES
@@ -15,9 +15,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-ARQUIVO_EXCEL = "base_alunos_institucional.xlsx"
 SENHA_ADMIN = os.getenv("SENHA_ADMIN_CENSO", "admin123")
 SALT_LGPD = os.getenv("SALT_LGPD_CENSO", "CENSO_IES_SALT_2026")
+
+conn = st.connection("gsheets", type=GSheetsConnection)
 
 OPCOES = {
     "curso_turno": [
@@ -199,7 +200,7 @@ VALORES_INICIAIS = {
 
 
 # ==============================================================================
-# 2. FUNÇÕES DE ETL, ANONIMIZAÇÃO E PERSISTÊNCIA EM EXCEL
+# 2. FUNÇÕES DE ETL, ANONIMIZAÇÃO E PERSISTÊNCIA NO GOOGLE SHEETS
 # ==============================================================================
 def padronizar_chave(chave: str) -> str:
     if chave is None or (isinstance(chave, float) and pd.isna(chave)):
@@ -214,28 +215,40 @@ def gerar_id_anonimo(chave: str) -> str:
 
 
 def ler_base_bruta() -> pd.DataFrame:
-    if not os.path.exists(ARQUIVO_EXCEL):
-        return pd.DataFrame()
     try:
-        df = pd.read_excel(
-            ARQUIVO_EXCEL,
-            sheet_name="Respostas_Brutas",
-            dtype={"chave_inscricao": str},
-        )
+        df = conn.read(worksheet="Respostas_Brutas", ttl=0)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        df = df.dropna(how="all")
         if not df.empty and "chave_inscricao" in df.columns:
-            df["chave_inscricao"] = df["chave_inscricao"].apply(padronizar_chave)
-        return df
+            df["chave_inscricao"] = (
+                df["chave_inscricao"]
+                .astype(str)
+                .str.replace(r"\.0$", "", regex=True)
+                .apply(padronizar_chave)
+            )
+            df = df[df["chave_inscricao"] != ""]
+        return df.reset_index(drop=True)
     except Exception as erro:
-        st.error(f"Falha ao ler '{ARQUIVO_EXCEL}': {erro}")
+        st.error(f"Falha ao ler 'Respostas_Brutas' no Google Sheets: {erro}")
         return pd.DataFrame()
 
 
 def transformar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
-    if df_bruto.empty:
+    if df_bruto is None or df_bruto.empty:
         return pd.DataFrame()
 
     df = df_bruto.copy()
-    df["chave_inscricao"] = df["chave_inscricao"].astype(str).apply(padronizar_chave)
+    df["chave_inscricao"] = (
+        df["chave_inscricao"]
+        .astype(str)
+        .str.replace(r"\.0$", "", regex=True)
+        .apply(padronizar_chave)
+    )
+    df = df[df["chave_inscricao"] != ""]
+    if df.empty:
+        return pd.DataFrame()
+
     df["id_anonimo"] = df["chave_inscricao"].apply(gerar_id_anonimo)
     df["bairro"] = (
         df["bairro"].fillna("NÃO INFORMADO").astype(str).str.strip().str.upper()
@@ -300,35 +313,15 @@ def transformar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def gravar_excel_seguro(df_bruto_atualizado: pd.DataFrame) -> bool:
-    df_tratado = transformar_base(df_bruto_atualizado)
-    pasta = os.path.dirname(os.path.abspath(ARQUIVO_EXCEL)) or "."
-    caminho_temp = None
+def gravar_sheets_seguro(df_bruto_atualizado: pd.DataFrame) -> bool:
     try:
-        with tempfile.NamedTemporaryFile(
-            delete=False, suffix=".xlsx", dir=pasta
-        ) as tmp:
-            caminho_temp = tmp.name
-
-        with pd.ExcelWriter(caminho_temp, engine="openpyxl") as writer:
-            df_bruto_atualizado.to_excel(
-                writer, sheet_name="Respostas_Brutas", index=False
-            )
-            df_tratado.to_excel(writer, sheet_name="Base_Tratada", index=False)
-
-        os.replace(caminho_temp, ARQUIVO_EXCEL)
+        df_tratado = transformar_base(df_bruto_atualizado)
+        conn.update(worksheet="Respostas_Brutas", data=df_bruto_atualizado)
+        conn.update(worksheet="Base_Tratada", data=df_tratado)
+        st.cache_data.clear()
         return True
-    except PermissionError:
-        st.error(
-            f"O arquivo '{ARQUIVO_EXCEL}' parece estar aberto no Excel. Feche-o e tente salvar novamente."
-        )
-        if caminho_temp and os.path.exists(caminho_temp):
-            os.remove(caminho_temp)
-        return False
     except Exception as erro:
-        st.error(f"Erro ao gravar o arquivo Excel: {erro}")
-        if caminho_temp and os.path.exists(caminho_temp):
-            os.remove(caminho_temp)
+        st.error(f"Erro ao gravar no Google Sheets: {erro}")
         return False
 
 
@@ -337,11 +330,12 @@ def salvar_resposta(registro: dict) -> bool:
     chave = padronizar_chave(registro["chave_inscricao"])
     registro["chave_inscricao"] = chave
 
-    if not df_atual.empty and chave in df_atual["chave_inscricao"].values:
-        df_atual = df_atual[df_atual["chave_inscricao"] != chave]
+    if not df_atual.empty and "chave_inscricao" in df_atual.columns:
+        if chave in df_atual["chave_inscricao"].values:
+            df_atual = df_atual[df_atual["chave_inscricao"] != chave]
 
     df_final = pd.concat([df_atual, pd.DataFrame([registro])], ignore_index=True)
-    return gravar_excel_seguro(df_final)
+    return gravar_sheets_seguro(df_final)
 
 
 def remover_por_chave(chave: str) -> bool:
@@ -350,22 +344,30 @@ def remover_por_chave(chave: str) -> bool:
     if df_atual.empty or chave_limpa not in df_atual["chave_inscricao"].values:
         return False
     df_filtrado = df_atual[df_atual["chave_inscricao"] != chave_limpa]
-    return gravar_excel_seguro(df_filtrado)
+    return gravar_sheets_seguro(df_filtrado)
 
 
 def zerar_sistema_completo() -> bool:
-    """Apaga o arquivo Excel da base e zera o estado do formulário/sessão."""
-    if os.path.exists(ARQUIVO_EXCEL):
-        try:
-            os.remove(ARQUIVO_EXCEL)
-        except PermissionError:
-            st.error(
-                f"Não foi possível apagar '{ARQUIVO_EXCEL}' porque o arquivo está aberto no Excel. Feche-o e tente novamente."
-            )
-            return False
-        except Exception as erro:
-            st.error(f"Erro ao remover '{ARQUIVO_EXCEL}': {erro}")
-            return False
+    """Limpa os dados das abas no Google Sheets mantendo a planilha existente e zera a sessão."""
+    try:
+        df_atual = ler_base_bruta()
+        if not df_atual.empty:
+            df_vazio_bruto = pd.DataFrame(columns=df_atual.columns)
+        else:
+            df_vazio_bruto = pd.DataFrame()
+
+        df_tratado_atual = transformar_base(df_atual)
+        if not df_tratado_atual.empty:
+            df_vazio_tratado = pd.DataFrame(columns=df_tratado_atual.columns)
+        else:
+            df_vazio_tratado = pd.DataFrame()
+
+        conn.update(worksheet="Respostas_Brutas", data=df_vazio_bruto)
+        conn.update(worksheet="Base_Tratada", data=df_vazio_tratado)
+        st.cache_data.clear()
+    except Exception as erro:
+        st.error(f"Erro ao limpar as abas no Google Sheets: {erro}")
+        return False
 
     st.session_state["chave_ativa"] = ""
     st.session_state["respostas"] = {
@@ -392,6 +394,8 @@ if "ciclo_form" not in st.session_state:
     st.session_state["ciclo_form"] = 0
 if "respostas" not in st.session_state:
     st.session_state["respostas"] = _clonar_padrao()
+if "admin_autenticado" not in st.session_state:
+    st.session_state["admin_autenticado"] = False
 
 
 def resetar_respostas(incrementar_ciclo: bool = True):
@@ -450,7 +454,11 @@ def carregar_respostas_existentes(chave: str) -> bool:
         if item.strip() in OPCOES["recursos_ti"]
     ]
 
-    r["aceite_lgpd"] = bool(linha.get("lgpd_aceite", False))
+    aceite_val = linha.get("lgpd_aceite", False)
+    if isinstance(aceite_val, str):
+        r["aceite_lgpd"] = aceite_val.strip().upper() in ("TRUE", "1", "SIM", "YES")
+    else:
+        r["aceite_lgpd"] = bool(aceite_val)
     return True
 
 
@@ -851,109 +859,74 @@ if perfil == "📝 Questionário do Aluno":
 # 6. TELA DO ADMINISTRADOR
 # ==============================================================================
 elif perfil == "🔐 Painel de Dados (Admin)":
-    st.title("🔐 Painel Administrativo — Base Consolidada e ETL")
-    senha = st.text_input(
-        "Senha de acesso:", type="password", placeholder="Digite a senha"
-    )
+    st.title("Painel Administrativo — ETL & Dados do Censo")
 
-    if senha != SENHA_ADMIN:
-        if senha:
-            st.error("Senha inválida.")
-        st.info(
-            "Informe a senha administrativa para consultar métricas e exportar bases."
-        )
+    if not st.session_state["admin_autenticado"]:
+        with st.form("form_login_admin"):
+            senha_digitada = st.text_input("Senha de acesso:", type="password")
+            entrar = st.form_submit_button("Entrar", type="primary")
+        if entrar:
+            if senha_digitada == SENHA_ADMIN:
+                st.session_state["admin_autenticado"] = True
+                st.rerun()
+            else:
+                st.error("Senha inválida.")
         st.stop()
+
+    col_top_l, col_top_r = st.columns([5, 1])
+    with col_top_r:
+        if st.button("Sair", use_container_width=True):
+            st.session_state["admin_autenticado"] = False
+            st.rerun()
 
     df_bruto = ler_base_bruta()
     df_tratado = transformar_base(df_bruto)
 
-    if df_tratado.empty:
-        st.warning("Ainda não há registros salvos na base.")
-    else:
-        st.subheader("🎯 Filtros")
-        f_col1, f_col2 = st.columns(2)
-        with f_col1:
-            lista_cursos = ["Todos"] + sorted(
-                df_tratado["curso_nome"].dropna().unique().tolist()
-            )
-            curso_sel = st.selectbox("Filtrar por curso:", lista_cursos)
-        with f_col2:
-            lista_turnos = ["Todos"] + sorted(
-                df_tratado["turno"].dropna().unique().tolist()
-            )
-            turno_sel = st.selectbox("Filtrar por turno:", lista_turnos)
-
-        df_filtrado = df_tratado.copy()
-        if curso_sel != "Todos":
-            df_filtrado = df_filtrado[df_filtrado["curso_nome"] == curso_sel]
-        if turno_sel != "Todos":
-            df_filtrado = df_filtrado[df_filtrado["turno"] == turno_sel]
-
-        st.subheader("📊 Indicadores Consolidados")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Respondentes", len(df_filtrado))
-        m2.metric("Trabalham / Estágio", int(df_filtrado["flag_trabalha"].sum()))
-        m3.metric("Com Computador/Notebook", int(df_filtrado["flag_computador"].sum()))
-        m4.metric("PcD / Neurodivergência", int(df_filtrado["flag_pcd"].sum()))
-
-        st.divider()
-        st.subheader("📈 Gráficos Analíticos")
-        g1, g2 = st.columns(2)
-        with g1:
-            st.markdown("**Respondentes por Curso / Turno**")
-            contagem_curso = df_filtrado["curso_turno"].value_counts()
-            st.bar_chart(contagem_curso)
-
-            st.markdown("**Renda Familiar Mensal**")
-            contagem_renda = df_filtrado["renda_familiar"].value_counts()
-            st.bar_chart(contagem_renda)
-
-        with g2:
-            st.markdown("**Situação de Trabalho**")
-            contagem_trabalho = df_filtrado["situacao_trabalho"].value_counts()
-            st.bar_chart(contagem_trabalho)
-
-            st.markdown("**Canal de Aquisição**")
-            contagem_canal = df_filtrado["canal_aquisicao"].value_counts()
-            st.bar_chart(contagem_canal)
-
-        st.divider()
-        st.subheader("📋 Base Tratada")
-        st.dataframe(df_filtrado, use_container_width=True)
-
-        st.subheader("🗑️ Remover Registro Individual")
-        chaves_disponiveis = df_bruto["chave_inscricao"].dropna().unique().tolist()
-        if chaves_disponiveis:
-            chave_remover = st.selectbox(
-                "Selecione uma chave para remover:", chaves_disponiveis
-            )
-            if st.button("Remover Chave Selecionada"):
-                if remover_por_chave(chave_remover):
-                    st.success(
-                        f"Registro da chave '{chave_remover}' removido com sucesso."
-                    )
-                    st.rerun()
-
-    st.divider()
-    st.subheader("⚠️ Resetar Tudo e Zerar Sistema")
-    st.warning(
-        f"Esta ação apaga permanentemente o arquivo '{ARQUIVO_EXCEL}', zera todas as respostas "
-        "e limpa o formulário ativo para iniciar uma nova coleta do zero."
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Respostas Brutas", len(df_bruto))
+    m2.metric("Registros Únicos (ETL)", len(df_tratado))
+    m3.metric(
+        "Trabalham / Estágio",
+        int(df_tratado["flag_trabalha"].sum()) if not df_tratado.empty else 0,
+    )
+    m4.metric(
+        "Com Computador/Notebook",
+        int(df_tratado["flag_computador"].sum()) if not df_tratado.empty else 0,
     )
 
-    confirmar_reset = st.checkbox(
-        "Confirmo que desejo zerar todas as informações e apagar a base atual.",
-        key="confirmar_reset_admin",
+    aba1, aba2, aba3 = st.tabs(
+        ["📊 Base Tratada (Anonimizada)", "📄 Respostas Brutas", "⚙️ Gestão & Manutenção"]
     )
 
-    if st.button(
-        "🔄 Resetar Tudo e Zerar Informações",
-        type="primary",
-        disabled=not confirmar_reset,
-        use_container_width=True,
-    ):
-        if zerar_sistema_completo():
-            st.success(
-                "Base e informações zeradas com sucesso! Sistema pronto para nova pesquisa."
-            )
-            st.rerun()
+    with aba1:
+        if df_tratado.empty:
+            st.info("Nenhum registro processado na Base Tratada.")
+        else:
+            colunas_ocultas = [c for c in ["chave_inscricao", "nome_completo"] if c in df_tratado.columns]
+            st.dataframe(df_tratado.drop(columns=colunas_ocultas), use_container_width=True)
+
+    with aba2:
+        if df_bruto.empty:
+            st.info("Nenhuma resposta bruta encontrada.")
+        else:
+            st.dataframe(df_bruto, use_container_width=True)
+
+    with aba3:
+        st.subheader("Remover Registro por Chave de Inscrição")
+        chave_remover = st.text_input("Chave de inscrição a remover:")
+        if st.button("Excluir Registro"):
+            if remover_por_chave(chave_remover):
+                st.success("Registro removido e bases atualizadas no Google Sheets.")
+                st.rerun()
+            else:
+                st.warning("Chave não encontrada na base.")
+
+        st.divider()
+        st.subheader("Zerar Dados do Sistema")
+        confirmar_reset = st.checkbox(
+            "Confirmo que desejo apagar todas as respostas das abas Respostas_Brutas e Base_Tratada."
+        )
+        if st.button("🗑️ Zerar Sistema Completo", type="primary", disabled=not confirmar_reset):
+            if zerar_sistema_completo():
+                st.success("Dados das abas zerados com sucesso.")
+                st.rerun()
